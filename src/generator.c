@@ -21,9 +21,7 @@ static void visit_expression(struct astnode *ast,
                              struct ast_parameter_type_list *parameters,
                              struct ast_declaration_list *declarations);
 static void
-identifier_offset(char *identifier,
-                  struct ast_parameter_type_list *parameters,
-                  struct ast_declaration_list *declarations);
+identifier_offset(char *identifier);
 
 static char *
 get_32bit_register(int argnum)
@@ -70,6 +68,145 @@ static int
 align8(int size)
 {
     return size + ((size % 8 == 0) ?  0 : 8 - (size % 8));
+}
+
+/*
+ * The stack frame of a function is split into a static area and a dynamic
+ * area. Every parameter, scalar and fixed size array is assigned a
+ * compile-time-constant offset from the frame pointer (rbp) in the static
+ * area. A variable length array is given only an 8 byte pointer slot in the
+ * static area; its data is carved out of the dynamic area below and the slot
+ * holds the address of that data.
+ *
+ * ```
+ * int f()
+ * {
+ *     int i;
+ *     int array[g()];
+ * }
+ * ```
+ *
+ *              ---------   High memory
+ *             |   ret   |
+ *  rbp    ->   ---------
+ *             |    i    |      static area - constant offsets from rbp
+ *  rbp-16 ->   ---------
+ *             |  array  |--.   variable length array pointer slot
+ *  rbp-24 ->   ---------   |
+ *             |         | <-'  dynamic area - size known only at runtime
+ *             | array[] |
+ *  rsp    ->   ---------   Low memory (top of stack)
+ * ```
+ *
+ * An offset is the running total *after* adding the object's own size, so
+ * 'rbp - offset' is the base address of the object and indexing walks upward
+ * from there.
+ */
+struct frame_slot
+{
+    char *identifier;
+    int offset;
+    int is_vla;
+};
+
+#define MAX_FRAME_SLOTS 256
+static struct frame_slot frame_slots[MAX_FRAME_SLOTS];
+static int frame_slots_size;
+static int frame_static_size;
+
+static struct frame_slot *
+frame_find(char *identifier)
+{
+    int i;
+
+    for (i=0; i<frame_slots_size; i++)
+    {
+        if (strcmp(identifier, frame_slots[i].identifier) == 0)
+        {
+            return &frame_slots[i];
+        }
+    }
+    return NULL;
+}
+
+static void
+frame_add_slot(char *identifier, int size, int is_vla)
+{
+    assert(frame_slots_size < MAX_FRAME_SLOTS);
+
+    frame_static_size += size;
+
+    frame_slots[frame_slots_size].identifier = identifier;
+    frame_slots[frame_slots_size].offset = frame_static_size;
+    frame_slots[frame_slots_size].is_vla = is_vla;
+    frame_slots_size += 1;
+}
+
+/*
+ * A declarator is a variable length array if it has a count that is not an
+ * integer literal. A literal count is folded here so that 'int a[4]' stays in
+ * the static area and costs no indirection.
+ */
+static int
+is_variable_length(struct ast_declarator *declarator)
+{
+    return declarator->count != NULL &&
+           declarator->count->elided_type != AST_INTEGER_CONSTANT;
+}
+
+/*
+ * Assign a constant frame offset to every parameter and local of a function.
+ * This runs before any code is emitted for the function body so that a
+ * variable's address never depends on a value that is only known at runtime.
+ */
+static void
+build_frame(struct ast_parameter_type_list *parameters,
+            struct ast_declaration_list *declarations)
+{
+    int i, j, size;
+    struct ast_declaration *declaration;
+    struct ast_declarator *declarator;
+
+    frame_slots_size = 0;
+
+    /*
+     * Begin at 8 as the old rbp push is on the stack.
+     */
+    frame_static_size = 8;
+
+    for (i=0; parameters && i<parameters->size; i++)
+    {
+        declaration = parameters->items[i];
+
+        frame_add_slot(declaration->declarators[0]->declarator_identifier,
+                       align8(size_of_type(declaration->type_specifiers)),
+                       0);
+    }
+
+    for (i=0; declarations && i<declarations->size; i++)
+    {
+        declaration = declarations->items[i];
+
+        for (j=0; j<declaration->declarators_size; j++)
+        {
+            declarator = declaration->declarators[j];
+            size = align8(size_of_type(declaration->type_specifiers));
+
+            if (is_variable_length(declarator))
+            {
+                frame_add_slot(declarator->declarator_identifier, 8, 1);
+            }
+            else if (declarator->count != NULL)
+            {
+                frame_add_slot(declarator->declarator_identifier,
+                               size * declarator->count->int_value, 0);
+            }
+            else
+            {
+                frame_add_slot(declarator->declarator_identifier, size, 0);
+            }
+        }
+    }
 }
 
 /*
@@ -242,8 +379,7 @@ visit_function_call(struct ast_expression *ast,
         }
         else if (ast->arguments[i]->kind == PTR_VALUE)
         {
-            identifier_offset(ast->arguments[i]->identifier,
-                              parameters, declarations);
+            identifier_offset(ast->arguments[i]->identifier);
             write_assembly("  mov (%%rbx), %%rax");
             write_assembly("  mov (%%rax), %%%s", get_32bit_register(i));
         }
@@ -331,7 +467,7 @@ visit_identifier(struct ast_expression *ast,
 
         if (strcmp(ast->identifier, parameter->declarators[0]->declarator_identifier) == 0)
         {
-            identifier_offset(ast->identifier, parameters, declarations);
+            identifier_offset(ast->identifier);
             write_assembly("  mov (%%rbx), %%eax");
             goto done;
         }
@@ -348,7 +484,7 @@ visit_identifier(struct ast_expression *ast,
 
         if (ast->kind == PTR_VALUE)
         {
-            identifier_offset(ast->identifier, parameters, declarations);
+            identifier_offset(ast->identifier);
             write_assembly("  leaq (%%rbx), %%rax");
         }
         else
@@ -357,7 +493,7 @@ visit_identifier(struct ast_expression *ast,
             {
                 visit_expression((struct astnode *)ast->extra, parameters, declarations);
                 write_assembly("  push %%rax");
-                identifier_offset(ast->identifier, parameters, declarations);
+                identifier_offset(ast->identifier);
                 write_assembly("  pop %%rax");
                 write_assembly("  mov %%rax, %%rcx");
                 write_assembly("  leaq (%%rbx), %%rdx");
@@ -366,7 +502,7 @@ visit_identifier(struct ast_expression *ast,
             }
             else
             {
-                identifier_offset(ast->identifier, parameters, declarations);
+                identifier_offset(ast->identifier);
                 write_assembly("  mov (%%rbx), %%eax");
             }
         }
@@ -536,92 +672,31 @@ visit_equality_expression(struct ast_binary_op *ast,
     }
 }
 
+/*
+ * Load the address of a parameter or local into rbx. The frame layout was
+ * fixed by build_frame() before any code was emitted, so this is a single
+ * instruction and, crucially, evaluates nothing at runtime.
+ */
 static void
-identifier_offset(char *identifier,
-                  struct ast_parameter_type_list *parameters,
-                  struct ast_declaration_list *declarations)
+identifier_offset(char *identifier)
 {
-    int i, j, local_size;
-    struct ast_declaration *parameter;
-    struct ast_declaration *declaration;
+    struct frame_slot *slot;
 
-    /*
-     * Caculate start of local variables offset from block pointer.
-     *
-     * Local variables are offset from the frame pointer (rbp) based on
-     * declaration position in the function. In the following function, 'i' is
-     * declared first so it is immediately below the frame pointer in the
-     * stack.
-     *
-     * ```
-     * void f()
-     * {
-     *     int i;
-     *     int a[4];
-     * }
-     * ```
-     *
-     * In this case 'i' would be at  8 off frame pointer and 'a' would be 24
-     * off frame pointer (24 == 8 + 4 * 4).
-     *
-     *              ---------   High memory
-     *             |   ret   |
-     *  rbp    ->   ---------
-     *             |   i     |
-     *  rbp-8  ->   ---------
-     *             |         |
-     *             |   a     |
-     *             |         |
-     *  rbp-24 ->   ---------   Low memory (top of stack)
-     */
-    write_assembly("  mov $8, %%rcx");
-    for (i=0; parameters && i<parameters->size; i++)
+    slot = frame_find(identifier);
+    assert(slot != NULL);
+
+    if (slot->is_vla)
     {
-        parameter = parameters->items[i];
-
-        write_assembly("  add $%d, %%rcx",
-                       align8(size_of_type(parameter->type_specifiers)));
-        if (strcmp(identifier,
-                   parameter->declarators[0]->declarator_identifier) == 0)
-        {
-            goto end;
-        }
+        /*
+         * The array's address was computed once in the prologue and parked in
+         * its static pointer slot, so nothing is re-evaluated here.
+         */
+        write_assembly("  movq -%d(%%rbp), %%rbx", slot->offset);
     }
-
-    for (i=0; declarations && i<declarations->size; i++)
+    else
     {
-        declaration = declarations->items[i];
-
-        for (j=0; j<declaration->declarators_size; j++)
-        {
-            if (declaration->declarators[j]->count != NULL)
-            {
-                write_assembly("  push %%rcx");
-                visit_expression(
-                    (struct astnode *)declaration->declarators[j]->count,
-                    parameters, declarations);
-                write_assembly("  imul $%d, %%rax",
-                               align8(size_of_type(declaration->type_specifiers)));
-                write_assembly("  pop %%rcx");
-                write_assembly("  add %%rax, %%rcx");
-            }
-            else
-            {
-                write_assembly("  add $%d, %%rcx",
-                               align8(size_of_type(declaration->type_specifiers)));
-            }
-        }
-
-        if (strcmp(identifier,
-                   declaration->declarators[0]->declarator_identifier) == 0)
-        {
-            goto end;
-        }
+        write_assembly("  leaq -%d(%%rbp), %%rbx", slot->offset);
     }
-
-end:
-    write_assembly("  movq %%rbp, %%rbx");
-    write_assembly("  subq %%rcx, %%rbx");
 }
 
 static void
@@ -637,8 +712,7 @@ visit_assignment_expression(struct ast_binary_op *ast,
             {
                 visit_expression(ast->right, parameters, declarations);
                 write_assembly("  push %%rax");
-                identifier_offset(((struct ast_expression *)ast->left)->identifier,
-                                   parameters, declarations);
+                identifier_offset(((struct ast_expression *)ast->left)->identifier);
                 write_assembly("  push %%rbx");
                 visit_expression((struct astnode *)((struct ast_expression *)ast->left)->extra, parameters, declarations);
                 write_assembly("  mov %%rax, %%rdi");
@@ -651,8 +725,7 @@ visit_assignment_expression(struct ast_binary_op *ast,
             {
                 visit_expression(ast->right, parameters, declarations);
                 write_assembly("  push %%rax");
-                identifier_offset(((struct ast_expression *)ast->left)->identifier,
-                                   parameters, declarations);
+                identifier_offset(((struct ast_expression *)ast->left)->identifier);
                 write_assembly("  pop %%rax");
                 write_assembly("  mov %%rax, (%%rbx)");
             }
@@ -664,8 +737,7 @@ visit_assignment_expression(struct ast_binary_op *ast,
             {
                 visit_expression(ast->right, parameters, declarations);
                 write_assembly("  push %%rax");
-                identifier_offset(((struct ast_expression *)ast->left)->identifier,
-                                   parameters, declarations);
+                identifier_offset(((struct ast_expression *)ast->left)->identifier);
                 write_assembly("  push %%rbx");
                 visit_expression((struct astnode *)((struct ast_expression *)ast->left)->extra, parameters, declarations);
                 write_assembly("  mov %%rax, %%rdi");
@@ -680,8 +752,7 @@ visit_assignment_expression(struct ast_binary_op *ast,
             {
                 visit_expression(ast->right, parameters, declarations);
                 write_assembly("  push %%rax");
-                identifier_offset(((struct ast_expression *)ast->left)->identifier,
-                                   parameters, declarations);
+                identifier_offset(((struct ast_expression *)ast->left)->identifier);
                 write_assembly("  pop %%rax");
                 write_assembly("  mov %%eax, %%ecx");
                 write_assembly("  mov (%%rbx), %%eax");
@@ -696,8 +767,7 @@ visit_assignment_expression(struct ast_binary_op *ast,
             {
                 visit_expression(ast->right, parameters, declarations);
                 write_assembly("  push %%rax");
-                identifier_offset(((struct ast_expression *)ast->left)->identifier,
-                                   parameters, declarations);
+                identifier_offset(((struct ast_expression *)ast->left)->identifier);
                 write_assembly("  push %%rbx");
                 visit_expression((struct astnode *)((struct ast_expression *)ast->left)->extra, parameters, declarations);
                 write_assembly("  mov %%rax, %%rdi");
@@ -712,8 +782,7 @@ visit_assignment_expression(struct ast_binary_op *ast,
             {
                 visit_expression(ast->right, parameters, declarations);
                 write_assembly("  push %%rax");
-                identifier_offset(((struct ast_expression *)ast->left)->identifier,
-                                   parameters, declarations);
+                identifier_offset(((struct ast_expression *)ast->left)->identifier);
                 write_assembly("  pop %%rax");
                 write_assembly("  mov %%eax, %%ecx");
                 write_assembly("  mov (%%rbx), %%eax");
@@ -728,8 +797,7 @@ visit_assignment_expression(struct ast_binary_op *ast,
             {
                 visit_expression(ast->right, parameters, declarations);
                 write_assembly("  push %%rax");
-                identifier_offset(((struct ast_expression *)ast->left)->identifier,
-                                   parameters, declarations);
+                identifier_offset(((struct ast_expression *)ast->left)->identifier);
                 write_assembly("  push %%rbx");
                 visit_expression((struct astnode *)((struct ast_expression *)ast->left)->extra, parameters, declarations);
                 write_assembly("  mov %%rax, %%rdi");
@@ -744,8 +812,7 @@ visit_assignment_expression(struct ast_binary_op *ast,
             {
                 visit_expression(ast->right, parameters, declarations);
                 write_assembly("  push %%rax");
-                identifier_offset(((struct ast_expression *)ast->left)->identifier,
-                                   parameters, declarations);
+                identifier_offset(((struct ast_expression *)ast->left)->identifier);
                 write_assembly("  pop %%rax");
                 write_assembly("  mov %%eax, %%ecx");
                 write_assembly("  mov (%%rbx), %%eax");
@@ -876,11 +943,10 @@ visit_function_definition(struct ast_function *ast)
 {
     /* add to local symbol table */
 
-    int i, j;
+    int i, j, slot;
     struct listnode *list;
     struct astnode *statement;
     struct ast_declarator *declarator;
-    struct ast_declaration *parameter;
     struct ast_declaration *declaration;
     struct ast_compound_statement *compound;
     struct ast_parameter_type_list *parameters;
@@ -900,35 +966,49 @@ visit_function_definition(struct ast_function *ast)
     write_assembly("  push %%rbp");
     write_assembly("  movq %%rsp, %%rbp");
 
+    build_frame(parameters, compound->declarations);
+
     /*
-     * Begin at 8 as old rbp push is on the stack.
+     * Reserve the static area in one go. Every parameter, scalar and fixed
+     * size array lives here at a constant offset from rbp, as does the pointer
+     * slot of each variable length array. Reserving it up front means the
+     * address of a local never depends on a value computed at runtime.
      *
      * NOTE: System-V AMD64 ABI specifies in section 3.2.3 that the 6 function
      * arguments are passed through registers. The remainder is pushed on the
      * stack.
-     */
-    write_assembly("  subq $8, %%rsp");
-    for (i=0; parameters && i<parameters->size; i++)
-    {
-        parameter = parameters->items[i];
-
-        write_assembly("  pushq %%%s", get_64bit_register(i));
-    }
-
-    /*
-     * Reserve stack space for local variables in this function so that if this
-     * function calls another function it will not clobber this functions local
-     * variables on the stack.
      *
      * NOTE: System-V AMD64 ABI mandates in section 3.2.2 that the stack frame
-     * must be 16 bytes aligned.
+     * must be 16 bytes aligned. Align here because the declarations below may
+     * emit a call while evaluating a size expression or an initializer.
      */
+    write_assembly("  subq $%d, %%rsp", frame_static_size);
+    write_assembly("  andq $0xFFFFFFFFFFFFFFF0, %%rsp");
+
+    for (i=0; parameters && i<parameters->size; i++)
+    {
+        write_assembly("  movq %%%s, -%d(%%rbp)", get_64bit_register(i),
+                       frame_slots[i].offset);
+    }
+
+    slot = parameters ? parameters->size : 0;
+
     for (i=0; compound->declarations && i<compound->declarations->size; i++)
     {
         declaration = compound->declarations->items[i];
-        for (j=0; j<declaration->declarators_size; j++)
+        for (j=0; j<declaration->declarators_size; j++, slot++)
         {
-            if (declaration->declarators[j]->count != NULL)
+            /*
+             * A variable length array's size expression is evaluated exactly
+             * once, here, where the declaration is reached. Its data is taken
+             * from the dynamic area and the resulting address is stored in the
+             * array's static pointer slot, so later references to *any* local
+             * never need to evaluate the size expression again.
+             *
+             * The andq only ever lowers rsp, so the array still receives at
+             * least the requested number of bytes.
+             */
+            if (frame_slots[slot].is_vla)
             {
                 visit_expression(
                     (struct astnode *)declaration->declarators[j]->count,
@@ -937,11 +1017,9 @@ visit_function_definition(struct ast_function *ast)
                 write_assembly("  imul $%d, %%eax",
                                align8(size_of_type(declaration->type_specifiers)));
                 write_assembly("  subq %%rax, %%rsp");
-            }
-            else
-            {
-                write_assembly("  subq $%d, %%rsp",
-                               align8(size_of_type(declaration->type_specifiers)));
+                write_assembly("  andq $0xFFFFFFFFFFFFFFF0, %%rsp");
+                write_assembly("  movq %%rsp, -%d(%%rbp)",
+                               frame_slots[slot].offset);
             }
 
             if (declaration->declarators[j]->initializer)
@@ -952,15 +1030,12 @@ visit_function_definition(struct ast_function *ast)
                     compound->declarations);
                 write_assembly("  push %%rax");
                 identifier_offset(
-                     declaration->declarators[j]->declarator_identifier,
-                     parameters,
-                     compound->declarations);
+                     declaration->declarators[j]->declarator_identifier);
                 write_assembly("  pop %%rax");
                 write_assembly("  mov %%rax, (%%rbx)");
             }
         }
     }
-    write_assembly("  andq $0xFFFFFFFFFFFFFFF0, %%rsp");
 
     for (i=0; compound->statements && i<compound->statements->size; i++)
     {
